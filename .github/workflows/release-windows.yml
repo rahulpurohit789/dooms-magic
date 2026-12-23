@@ -1,0 +1,153 @@
+name: Release Windows
+
+on:
+  push:
+    tags: ['windows-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to publish, such as windows-v0.1.1, created at this run's commit if it does not exist yet. Leave it empty to only build the zip and print its SHA-256, publishing nothing.
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Two machines build the zip in different folders, one with PowerShell 7 and one with Windows PowerShell.
+    # The zips must be the same, byte for byte, which is what lets anyone check a release by building it.
+    name: Build the zip on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            shell: pwsh
+            path: doom's magic
+          - os: windows-2025
+            shell: powershell
+            path: another/folder
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: ${{ matrix.path }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: ${{ matrix.path }}/Windows/global.json
+      # release.ps1 builds the app, adds Whisper and its model with each download's SHA-256 checked, and writes the zip.
+      - name: Build the zip with PowerShell 7
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: ./${{ matrix.path }}/Windows/release.ps1
+      - name: Build the zip with Windows PowerShell
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: ./${{ matrix.path }}/Windows/release.ps1
+      - name: Keep the SHA-256 and the list of files
+        uses: actions/upload-artifact@v4
+        with:
+          name: sums-${{ matrix.os }}
+          path: |
+            ${{ matrix.path }}/Windows/release/SHA256SUMS-windows.txt
+            ${{ matrix.path }}/Windows/release/DoomsMagic-Windows-files.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Keep the zip for publishing
+        if: matrix.os == 'windows-2022' && (github.event_name == 'push' || inputs.tag != '')
+        uses: actions/upload-artifact@v4
+        with:
+          name: zip
+          path: ${{ matrix.path }}/Windows/release/DoomsMagic-Windows.zip
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  compare:
+    name: Compare the two builds
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sums-*
+      - name: Compare
+        run: |
+          cat sums-windows-2022/SHA256SUMS-windows.txt sums-windows-2025/SHA256SUMS-windows.txt
+          if ! cmp -s sums-windows-2022/SHA256SUMS-windows.txt sums-windows-2025/SHA256SUMS-windows.txt; then
+            echo "::error::The two builds gave different zips. The files that differ:"
+            diff sums-windows-2022/DoomsMagic-Windows-files.txt sums-windows-2025/DoomsMagic-Windows-files.txt || true
+            exit 1
+          fi
+          {
+            echo "Both builds gave the same DoomsMagic-Windows.zip."
+            echo
+            echo '```'
+            cat sums-windows-2022/SHA256SUMS-windows.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish the release
+    needs: compare
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the tag
+        run: |
+          case "$TAG" in windows-v*) ;; *) echo "::error::$TAG is not a windows-v tag."; exit 1 ;; esac
+          tagged=$(git ls-remote --tags origin | awk -v t="refs/tags/$TAG" '$2 == t "^{}" { p = $1 } $2 == t { r = $1 } END { print (p ? p : r) }')
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG already points at $tagged, not at $GITHUB_SHA. Run this from the tag's commit."
+            exit 1
+          fi
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Windows/DoomsMagic.csproj | head -n 1)
+          if [ "${TAG#windows-v}" != "$version" ]; then
+            echo "::warning::$TAG does not match the app's version $version in Windows/DoomsMagic.csproj."
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: zip
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: sums-windows-2022
+          path: release
+      - name: Check the zip against its SHA-256 and the release notes
+        working-directory: release
+        run: |
+          sha256sum -c SHA256SUMS-windows.txt
+          hash=$(cut -d ' ' -f 1 SHA256SUMS-windows.txt)
+          notes=../.github/release-notes/$TAG.md
+          # The notes name the zip that was tested, so a zip with another SHA-256 is not that zip.
+          if [ -f "$notes" ] && ! grep -q "$hash" "$notes"; then
+            echo "::error::$notes does not give this zip's SHA-256, $hash."
+            exit 1
+          fi
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(release/DoomsMagic-Windows.zip release/SHA256SUMS-windows.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            notes=.github/release-notes/$TAG.md
+            if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+            gh release create "$TAG" "${assets[@]}" --target "$GITHUB_SHA" --latest=false --title "doom's magic for windows ${TAG#windows-v}" "$@"
+          fi

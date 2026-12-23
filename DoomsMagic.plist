@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>DoomsMagic</string>
+    <key>CFBundleIdentifier</key><string>com.doomsmagic.app</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleName</key><string>Doom's Magic</string>
+    <key>CFBundleDisplayName</key><string>Doom's Magic</string>
+    <key>CFBundleIconFile</key><string>DoomsMagic.icns</string>
+    <key>CFBundleShortVersionString</key><string>0.2.3</string>
+    <key>CFBundleVersion</key><string>5</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Listen to a spoken command when you press the microphone.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Transcribe your command on this Mac, or with Apple’s servers if you allow that in Voice settings.</string>
+    <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+</dict>
+</plist>

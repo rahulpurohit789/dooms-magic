@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to publish, created at this run's commit if it does not exist yet
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  mac:
+    name: Build and publish the Mac app
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+      # The first release's page was shared widely, so its download always serves the newest build.
+      FIRST: v0.1.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the tag
+        run: |
+          tagged=$(git ls-remote --tags origin | awk -v t="refs/tags/$TAG" '$2 == t "^{}" { p = $1 } $2 == t { r = $1 } END { print (p ? p : r) }')
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG already points at $tagged, not at $GITHUB_SHA. Run this from the tag's commit."
+            exit 1
+          fi
+      - name: Show the toolchain
+        run: |
+          sw_vers
+          swift --version
+      - name: Build the app
+        run: ./build.sh
+      - name: Make the disk image
+        run: |
+          rm -rf dist/dmg
+          mkdir -p dist/dmg
+          ditto "dist/Doom's Magic.app" "dist/dmg/Doom's Magic.app"
+          ln -s /Applications dist/dmg/Applications
+          for attempt in 1 2 3; do
+            hdiutil create -volname "Doom's Magic" -srcfolder dist/dmg -ov -format UDZO dist/DoomsMagic-Mac.dmg && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
+          hdiutil verify dist/DoomsMagic-Mac.dmg
+          (cd dist && shasum -a 256 DoomsMagic-Mac.dmg DoomsMagic-Mac.zip | tee SHA256SUMS.txt)
+      - name: Publish the release
+        run: |
+          assets=(dist/DoomsMagic-Mac.dmg dist/DoomsMagic-Mac.zip dist/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            notes=.github/release-notes/$TAG.md
+            if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+            gh release create "$TAG" "${assets[@]}" --target "$GITHUB_SHA" --latest --title "doom's magic ${TAG#v}" "$@"
+          fi
+      - name: Point the first release's download at this build
+        if: ${{ env.TAG != env.FIRST }}
+        run: |
+          gh release view "$FIRST" >/dev/null 2>&1 || exit 0
+          mkdir -p dist/first
+          original="DoomsMagic-Mac-${FIRST#v}.dmg"
+          if ! gh release view "$FIRST" --json assets -q '.assets[].name' | grep -x "$original" >/dev/null; then
+            gh release download "$FIRST" -p DoomsMagic-Mac.dmg -D dist/first
+            mv dist/first/DoomsMagic-Mac.dmg "dist/first/$original"
+            gh release upload "$FIRST" "dist/first/$original"
+          fi
+          gh release upload "$FIRST" dist/DoomsMagic-Mac.dmg --clobber
+          gh release view "$FIRST" --json body -q .body > dist/first/body.md
+          awk '/<!-- latest-build -->/ { skip = 1 } !skip { print } /<!-- \/latest-build -->/ { skip = 0 }' \
+            dist/first/body.md > dist/first/rest.md
+          {
+            echo "<!-- latest-build -->"
+            echo "> **update:** \`DoomsMagic-Mac.dmg\` below is now doom's magic ${TAG#v}, the latest build. see [what changed](https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG). the original ${FIRST#v} build, with the sha256 below, is still here as \`$original\`."
+            echo "<!-- /latest-build -->"
+            echo
+            sed '/./,$!d' dist/first/rest.md
+          } > dist/first/notes.md
+          gh release edit "$FIRST" --notes-file dist/first/notes.md

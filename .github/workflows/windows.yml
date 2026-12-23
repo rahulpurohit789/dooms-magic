@@ -1,0 +1,258 @@
+name: Windows
+
+on:
+  push:
+    branches: [main, 'claude/**']
+    paths: ['Windows/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['Windows/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core tests on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Run the platform-neutral tests
+        run: dotnet test Windows/Tests --nologo
+      - name: Compile the Windows app
+        run: dotnet build Windows/DoomsMagic.csproj --nologo
+
+  desktop:
+    name: Build and desktop checks
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: Windows
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Publish the portable build
+        run: ./build.ps1
+      - name: Build with checks
+        run: dotnet build DoomsMagic.csproj --no-restore
+      - name: Run the built-in desktop checks
+        run: |
+          # Twice, so a check that only passes on a lucky run shows up here.
+          $binary = "./bin/Debug/net8.0-windows/win-x64/DoomsMagic.exe"
+          foreach ($run in 1, 2) {
+            $report = "$PWD/checks-$run.txt"
+            $result = Start-Process $binary -ArgumentList "--test", $report, "--animate", "--recordable" -PassThru -Wait
+            Write-Output "CHECK RUN $run"
+            Get-Content $report
+            if ($result.ExitCode -ne 0 -or !(Select-String -Path $report -SimpleMatch "All selected checks passed.")) {
+              throw "Windows checks failed on run $run"
+            }
+          }
+      - name: Time a cold start of the portable build
+        run: |
+          # The published app starts once with --timings and plays the offline preview. Its log holds CI-runner numbers.
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          $log = "$PWD/artifacts/timings-cold-start.txt"
+          Set-Content $log "# CI-runner numbers: first start of the published portable build on a GitHub windows-2022 VM, with --demo"
+          # Doom's Magic keeps the file open while it runs, so it is read with sharing allowed.
+          function Read-Log { $stream = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite'); try { (New-Object IO.StreamReader $stream).ReadToEnd() } finally { $stream.Dispose() } }
+          $app = Start-Process ./dist/DoomsMagic.exe -ArgumentList "--demo", "--timings", $log -PassThru
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          while ($clock.Elapsed.TotalSeconds -lt 60 -and (Read-Log) -notmatch 'req=1 sent.+reply') { Start-Sleep -Milliseconds 250 }
+          Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          $text = Read-Log
+          Write-Output $text
+          if ($text -notmatch 'mark=visible ms_since_process_start=\d+') { throw "The portable build wrote no mark for its first frame" }
+          if ($text -notmatch 'req=1 sent.+reply') { throw "The offline preview has no summary line" }
+      - name: Print the measurements and small previews of the pictures
+        if: always() && startsWith(github.ref, 'refs/heads/claude/')
+        run: |
+          # Work branches print what the checks saved, so a reviewer can read it from the log.
+          Get-ChildItem artifacts -Filter *.txt -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName | ForEach-Object {
+            Write-Output "REPORT-BEGIN $($_.Name)"
+            Get-Content $_.FullName
+            Write-Output "REPORT-END"
+          }
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem artifacts -Filter *.png -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -First 100 | ForEach-Object {
+            $image = [System.Drawing.Image]::FromFile($_.FullName)
+            $scale = [Math]::Min(1.0, 720.0 / $image.Width)
+            $small = New-Object System.Drawing.Bitmap $image, ([int][Math]::Max(1, $image.Width * $scale)), ([int][Math]::Max(1, $image.Height * $scale))
+            $stream = New-Object System.IO.MemoryStream
+            $small.Save($stream, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            Write-Output "PREVIEW-BEGIN $($_.Name)"
+            [Convert]::ToBase64String($stream.ToArray(), 'InsertLineBreaks')
+            Write-Output "PREVIEW-END"
+            $small.Dispose(); $image.Dispose(); $stream.Dispose()
+          }
+      - name: Time first and later launches of the published build
+        # Slow, so it runs only when the workflow is started by hand.
+        if: always() && github.event_name == 'workflow_dispatch'
+        # Measurements only: they print to the log and never decide the result.
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path dist/DoomsMagic.exe)) { Write-Output 'No published build to time.'; return }
+          Add-Type -TypeDefinition @'
+          using System; using System.Runtime.InteropServices; using System.Text;
+          public static class Launches {
+              delegate bool Visit(IntPtr window, IntPtr state);
+              [DllImport("user32.dll")] static extern bool EnumWindows(Visit visit, IntPtr state);
+              [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+              [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int process);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int count);
+              public static string Visible(int process) {
+                  string found = null;
+                  EnumWindows((window, state) => {
+                      int owner; GetWindowThreadProcessId(window, out owner);
+                      if (owner != process || !IsWindowVisible(window)) return true;
+                      var title = new StringBuilder(256); GetWindowText(window, title, 256);
+                      if (title.Length == 0) return true;
+                      found = title.ToString(); return false;
+                  }, IntPtr.Zero);
+                  return found;
+              }
+          }
+          '@
+          $data = Join-Path $env:LOCALAPPDATA 'DoomsMagic'
+          function Reset-Profile([bool]$finished) {
+            Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
+            if ($finished) {
+              New-Item -ItemType Directory $data -Force | Out-Null
+              '{"finishedAccessSetup":true}' | Set-Content (Join-Path $data 'defaults.json')
+            }
+          }
+          # From the moment the exe is started, as by a double-click, until its first visible, titled window.
+          function Measure-Launch([string]$exe) {
+            $asked = Get-Date
+            $process = Start-Process $exe -PassThru
+            $title = $null
+            while (!$title -and ((Get-Date) - $asked).TotalSeconds -lt 90) {
+              Start-Sleep -Milliseconds 15
+              $title = [Launches]::Visible($process.Id)
+            }
+            $ms = [int]((Get-Date) - $asked).TotalMilliseconds
+            $created = [int]($process.StartTime - $asked).TotalMilliseconds
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            $process.WaitForExit(15000) | Out-Null
+            Start-Sleep -Milliseconds 500
+            "$ms ms to window `"$title`" (process created after $created ms)"
+          }
+          function Report-Startup([string]$exe, [string]$name) {
+            $report = Join-Path $env:RUNNER_TEMP "startup-$($name -replace '[^a-z0-9]+','-').txt"
+            $process = Start-Process $exe -ArgumentList '--startup-report', $report -PassThru
+            if (!$process.WaitForExit(240000)) { Stop-Process -Id $process.Id -Force; Write-Output "STARTUP $($name): no report within four minutes" }
+            Write-Output "STARTUP-BEGIN $name"
+            if (Test-Path $report) { Get-Content $report }
+            Write-Output 'STARTUP-END'
+          }
+          function Time-Builds($builds) {
+            foreach ($build in $builds) {
+              Reset-Profile $false
+              Write-Output "LAUNCH $($build.Name) · first launch of this exe, fresh profile: $(Measure-Launch $build.Exe)"
+              Reset-Profile $true
+              foreach ($run in 1..3) { Write-Output "LAUNCH $($build.Name) · later launch $($run): $(Measure-Launch $build.Exe)" }
+            }
+          }
+
+          # Speech needs the Whisper runtime beside the build.
+          ./dist/Get-Media.ps1 -Whisper
+          Get-ChildItem dist, dist/runtime | ForEach-Object { "SIZE $($_.FullName.Substring($PWD.Path.Length + 1)) $([math]::Round($_.Length / 1MB, 1)) MB" }
+          Write-Output "CPU $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name), $([Environment]::ProcessorCount) logical processors"
+
+          Time-Builds @(@{ Name = 'this build'; Exe = (Resolve-Path dist/DoomsMagic.exe).Path })
+          "Single-file extraction folder after launches: $(Test-Path (Join-Path $env:TEMP '.net'))"
+
+          # This build's own stages, then what the first press of the microphone button waits for.
+          foreach ($case in @(@{ Name = 'first run'; Finished = $false }, @{ Name = 'later launch'; Finished = $true }, @{ Name = 'later launch again'; Finished = $true })) {
+            Reset-Profile $case.Finished
+            Report-Startup dist/DoomsMagic.exe $case.Name
+          }
+          # The runtime's own startup settings, without a rebuild.
+          Reset-Profile $true
+          $env:DOTNET_TieredPGO = '0'
+          foreach ($run in 1..3) { Write-Output "LAUNCH this build, TieredPGO off · later launch $($run): $(Measure-Launch (Resolve-Path dist/DoomsMagic.exe).Path)" }
+          Remove-Item Env:DOTNET_TieredPGO
+          $env:DOTNET_TieredCompilation = '0'
+          foreach ($run in 1..3) { Write-Output "LAUNCH this build, tiered compilation off · later launch $($run): $(Measure-Launch (Resolve-Path dist/DoomsMagic.exe).Path)" }
+          Remove-Item Env:DOTNET_TieredCompilation
+
+          # Microsoft Defender's real-time protection is off on this runner and its drives are excluded. For a moment, as on a
+          # person's PC, protection is on with nothing excluded while a fresh copy is written, started and prepares speech.
+          $excluded = @((Get-MpPreference).ExclusionPath | Where-Object { $_ })
+          try {
+            if ($excluded.Count) { Remove-MpPreference -ExclusionPath $excluded }
+            Set-MpPreference -DisableRealtimeMonitoring $false
+            Start-Sleep -Seconds 5
+            "Real-time protection now: $((Get-MpComputerStatus).RealTimeProtectionEnabled), excluded: $((Get-MpPreference).ExclusionPath -join '; ') (was $($excluded -join '; '))"
+            $defended = Join-Path $env:TEMP 'defended'
+            $took = Measure-Command { Copy-Item dist $defended -Recurse }
+            "DEFENDED copy of the whole build folder: $([int]$took.TotalMilliseconds) ms"
+            Reset-Profile $false
+            Write-Output "LAUNCH with real-time protection · first launch of this copy, fresh profile: $(Measure-Launch (Join-Path $defended 'DoomsMagic.exe'))"
+            Reset-Profile $true
+            foreach ($run in 1..2) { Write-Output "LAUNCH with real-time protection · later launch $($run): $(Measure-Launch (Join-Path $defended 'DoomsMagic.exe'))" }
+            Reset-Profile $true
+            Remove-Item (Join-Path $defended 'runtime') -Recurse -Force
+            Copy-Item dist/runtime (Join-Path $defended 'runtime') -Recurse
+            Report-Startup (Join-Path $defended 'DoomsMagic.exe') 'with real-time protection, fresh runtime copy'
+          } catch { "Real-time protection run: $_" }
+          finally {
+            try {
+              Set-MpPreference -DisableRealtimeMonitoring $true
+              if ($excluded.Count) { Add-MpPreference -ExclusionPath $excluded }
+              Start-Sleep -Seconds 5
+              "Real-time protection back to: $((Get-MpComputerStatus).RealTimeProtectionEnabled), excluded: $((Get-MpPreference).ExclusionPath -join '; ')"
+            } catch { "Restoring Defender: $_" }
+          }
+
+          # A smaller exe for comparison: the same build with the single file compressed.
+          try {
+            dotnet publish DoomsMagic.csproj -c Release --no-restore -o dist-compressed -p:EnableCompressionInSingleFile=true | Out-Null
+            "SIZE dist-compressed/DoomsMagic.exe $([math]::Round((Get-Item dist-compressed/DoomsMagic.exe).Length / 1MB, 1)) MB"
+            Time-Builds @(@{ Name = 'compressed build'; Exe = (Resolve-Path dist-compressed/DoomsMagic.exe).Path })
+          } catch { "Compressed build: $_" }
+          # And the same build without ahead-of-time code: a smaller exe that compiles more at each launch.
+          try {
+            dotnet publish DoomsMagic.csproj -c Release --no-restore -o dist-jit -p:PublishReadyToRun=false | Out-Null
+            "SIZE dist-jit/DoomsMagic.exe $([math]::Round((Get-Item dist-jit/DoomsMagic.exe).Length / 1MB, 1)) MB"
+            Time-Builds @(@{ Name = 'build without ReadyToRun'; Exe = (Resolve-Path dist-jit/DoomsMagic.exe).Path })
+          } catch { "Build without ReadyToRun: $_" }
+
+          # Microsoft Defender: whether it scans on access here, and how long one scan of each large file takes.
+          try { Get-MpComputerStatus | Format-List AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled, IsTamperProtected } catch { "Defender status: $_" }
+          $scanner = Join-Path $env:ProgramFiles 'Windows Defender/MpCmdRun.exe'
+          foreach ($file in 'dist/DoomsMagic.exe', 'dist-compressed/DoomsMagic.exe', 'dist-jit/DoomsMagic.exe', 'dist/runtime/ggml-base.en.bin', 'dist/runtime/whisper-cli.exe') {
+            try {
+              $path = (Resolve-Path $file).Path
+              $took = Measure-Command { & $scanner -Scan -ScanType 3 -File $path -DisableRemediation | Out-Null }
+              "DEFENDER scan of $file ($([math]::Round((Get-Item $path).Length / 1MB, 1)) MB): $([int]$took.TotalMilliseconds) ms, exit $LASTEXITCODE"
+            } catch { "DEFENDER scan of $($file): $_" }
+          }
+          Reset-Profile $false
+      - name: Keep the check report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-checks
+          path: |
+            Windows/checks-*.txt
+            Windows/artifacts/**
+          if-no-files-found: ignore

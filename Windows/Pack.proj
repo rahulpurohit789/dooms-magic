@@ -1,0 +1,42 @@
+<Project>
+  <!-- Writes the release zip the same way on every machine: names in order, forward slashes and one
+       fixed date, so the zip's SHA-256 depends only on the files in it. release.ps1 runs this with the
+       .NET SDK, because the zip code inside Windows PowerShell and PowerShell 7 compresses differently. -->
+  <UsingTask TaskName="WriteZip" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Folder ParameterType="System.String" Required="true" />
+      <Zip ParameterType="System.String" Required="true" />
+      <Date ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.Globalization" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.IO.Compression" />
+      <Using Namespace="System.Linq" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var date = new DateTimeOffset(DateTime.ParseExact(Date, "yyyy-MM-dd", CultureInfo.InvariantCulture), TimeSpan.Zero);
+        string root = Path.GetFullPath(Folder).TrimEnd('\\', '/');
+        var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+            .Select(file => new { File = file, Name = file.Substring(root.Length + 1).Replace('\\', '/') })
+            .OrderBy(entry => entry.Name, StringComparer.Ordinal).ToArray();
+        File.Delete(Zip);
+        using (var archive = new ZipArchive(File.Create(Zip), ZipArchiveMode.Create))
+        {
+            foreach (var entry in files)
+            {
+                var written = archive.CreateEntry(entry.Name, CompressionLevel.Optimal);
+                written.LastWriteTime = date;
+                using (var from = File.OpenRead(entry.File))
+                using (var to = written.Open())
+                    from.CopyTo(to);
+            }
+        }
+        Log.LogMessage(MessageImportance.High, string.Format("{0} files in {1}", files.Length, Zip));
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="Zip">
+    <WriteZip Folder="$(Folder)" Zip="$(Zip)" Date="$(Date)" />
+  </Target>
+</Project>

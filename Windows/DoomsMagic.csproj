@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ApplicationIcon>DoomsMagic.ico</ApplicationIcon>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Version>0.1.1</Version>
+    <!-- Every file in the release zip carries this date, so two builds of one commit give the same zip. -->
+    <ReleaseDate>2026-12-17</ReleaseDate>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <!-- Native libraries stay beside the app in its folder instead of being unpacked to a temporary
+         folder on first launch, and the code is compiled ahead of time, so a cold start waits less. -->
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <DebugType>embedded</DebugType>
+    <!-- Lets the project compile on Linux and macOS. It still only runs on Windows. -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <!-- A release build keeps no folder names from the machine that made it and asks git nothing,
+         so the same sources give the same DoomsMagic.exe on any Windows machine. -->
+    <PathMap>$(MSBuildProjectDirectory)=/_/Windows</PathMap>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <EnableSourceLink>false</EnableSourceLink>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Tests build as their own project and share the sources in Core. -->
+    <Compile Remove="Tests/**" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="System.Speech" Version="8.0.0" />
+  </ItemGroup>
+</Project>
